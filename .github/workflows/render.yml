@@ -1,1 +1,442 @@
+# Pharon — فارون بيعمل الفيديو بنفسه
+# الملف ده لوحده كفاية: الصق محتواه في GitHub → Add file → Create new file
+# واسم الملف: .github/workflows/render.yml
+# محتاج حاجتين بس في Settings → Secrets and variables → Actions:
+#   PHARON_BASE = https://<اسم-البوت>.workers.dev
+#   PHARON_KEY  = مفتاح طويل (٣٢ حرف على الأقل)
+name: render
 
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "job id from the bridge (optional)"
+        required: false
+  schedule:
+    - cron: "7,17,27,37,47,57 * * * *"
+
+concurrency:
+  group: pharon-render
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: tools - ffmpeg and Pillow with Arabic shaping
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libraqm0 >/dev/null 2>&1 || true
+          ffmpeg -version | head -1
+          python3 -m pip install --quiet --upgrade pip
+          python3 -m pip install --quiet "pillow>=10"
+          python3 - <<'PYCHK'
+          from PIL import features, ImageFont
+          if not features.check("raqm"):
+              raise SystemExit("FATAL: this Pillow has no raqm, Arabic letters will not join. Nothing was rendered.")
+          print("pillow", ImageFont.__module__, "raqm ok")
+          PYCHK
+      - name: fonts - downloaded at run time, fail loudly
+        run: |
+          set -e
+          mkdir -p pipeline/fonts
+          BASE=https://raw.githubusercontent.com/google/fonts/main/ofl
+          get() {
+            echo "downloading $2"
+            if ! curl -fsSL --retry 3 --retry-delay 2 -o "pipeline/fonts/$2" "$BASE/$1"; then
+              echo "FATAL: could not download the font $2 from $BASE/$1 — stopping, nothing was rendered."
+              exit 1
+            fi
+            test -s "pipeline/fonts/$2" || { echo "FATAL: $2 came back empty"; exit 1; }
+          }
+          get ibmplexsansarabic/IBMPlexSansArabic-Bold.ttf IBMPlexSansArabic-Bold.ttf
+          get tajawal/Tajawal-Bold.ttf Tajawal-Bold.ttf
+          get almarai/Almarai-Bold.ttf Almarai-Bold.ttf
+          ls -l pipeline/fonts
+          python3 - <<'PYFONT'
+          from PIL import ImageFont
+          f = ImageFont.truetype("pipeline/fonts/IBMPlexSansArabic-Bold.ttf", 40, layout_engine=ImageFont.Layout.RAQM)
+          w = f.getlength("الداتيف", direction="rtl", language="ar")
+          if w <= 0:
+              raise SystemExit("FATAL: the Arabic font downloaded but measures nothing")
+          print("font ok, arabic width", round(w, 1))
+          PYFONT
+      - name: renderer - written inline then compiled
+        run: |
+          set -e
+          mkdir -p service pipeline
+          cat > service/render_service.py <<'PYEOF'
+          #!/usr/bin/env python3
+          # -*- coding: utf-8 -*-
+          """Pharon video renderer — runs on the free host, unattended.
+
+          One run = one pass over the bridge:
+            1. ask the worker for the next video job (the worker already wrote the script
+               with Gemini and stored it on the job),
+            2. ask the worker for the voice of every line (/bridge/tts — the Gemini key
+               never leaves Cloudflare),
+            3. render the frames + mp4 with the «قاعدة في دقيقتين» pipeline,
+            4. upload the mp4 to the worker, which sends it to Amr on WhatsApp.
+
+          No agent, no human, no local state: everything it needs comes from the two
+          secrets PHARON_BASE and PHARON_KEY. Standard library + the render pipeline.
+          """
+
+          import json
+          import mimetypes
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import uuid
+
+          HERE = os.path.dirname(os.path.abspath(__file__))
+          WORK = os.path.join(HERE, "work")
+          BASE = (os.environ.get("PHARON_BASE") or "").rstrip("/")
+          KEY = (os.environ.get("PHARON_KEY") or "").strip()
+          VOICE = os.environ.get("PHARON_VOICE", "Alnilam")
+          GH_API = os.environ.get("GITHUB_API", "https://api.github.com").rstrip("/")
+          GH_UPLOAD = os.environ.get("GITHUB_UPLOAD_API", "https://uploads.github.com").rstrip("/")
+          TIMEOUT = 180
+          MAX_UPLOAD = 16 * 1024 * 1024
+
+          AR_STYLE = "warm Egyptian Arabic, young male teacher, natural and energetic, like explaining to a friend"
+          DE_STYLE = "native German, clear and calm, natural pronunciation"
+
+
+          def log(msg):
+              print("[render] %s" % msg, flush=True)
+
+
+          def call(method, path, payload=None, raw=None, ctype=None, want_bytes=False):
+              if not BASE:
+                  raise SystemExit("PHARON_BASE is not set")
+              url = BASE + path
+              if KEY:
+                  url += ("&" if "?" in url else "?") + "key=" + urllib.parse.quote(KEY, safe="")
+              data = None
+              headers = {"User-Agent": "pharon-render-service/1"}
+              if raw is not None:
+                  data = raw
+                  headers["Content-Type"] = ctype or "application/octet-stream"
+              elif payload is not None:
+                  data = json.dumps(payload, ensure_ascii=False).encode()
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                      body = resp.read()
+                      status = resp.status
+              except urllib.error.HTTPError as err:
+                  body = err.read()
+                  status = err.code
+              if want_bytes and status == 200:
+                  return status, body
+              try:
+                  return status, json.loads(body.decode("utf-8", "replace"))
+              except ValueError:
+                  return status, {"error": body.decode("utf-8", "replace")[:300]}
+
+
+          def register_if_needed():
+              """First run only: claim the bridge key. The worker keeps it in D1."""
+              status, body = call("POST", "/bridge/hello", payload={"key": KEY})
+              if status == 200 and body.get("ok"):
+                  log("bridge key registered")
+                  return True
+              log("could not register the key: %s %s" % (status, body))
+              return False
+
+
+          def publish_release(job_id, path, prompt):
+              """Publish the mp4 as a public release asset and return its URL."""
+              repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+              token = os.environ.get("GITHUB_TOKEN", "").strip()
+              if not repo or not token:
+                  return None
+              tag = "job-%s" % job_id
+              headers = {"authorization": "Bearer " + token, "accept": "application/vnd.github+json",
+                         "x-github-api-version": "2022-11-28", "user-agent": "pharon-render"}
+              req = urllib.request.Request("%s/repos/%s/releases" % (GH_API, repo),
+                                           data=json.dumps({"tag_name": tag, "name": "Pharon job %s" % job_id,
+                                                            "body": "فيديو طلب: " + str(prompt)[:300]}).encode(),
+                                           headers=dict(headers, **{"content-type": "application/json"}),
+                                           method="POST")
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      rel = json.loads(resp.read())
+              except urllib.error.HTTPError as err:
+                  detail = err.read().decode("utf-8", "replace")[:200]
+                  if err.code == 422:  # release already exists for this tag
+                      req2 = urllib.request.Request("%s/repos/%s/releases/tags/%s" % (GH_API, repo, tag),
+                                                    headers=headers)
+                      with urllib.request.urlopen(req2, timeout=60) as resp:
+                          rel = json.loads(resp.read())
+                  else:
+                      log("release create failed: %s %s" % (err.code, detail))
+                      return None
+
+              name = "pharon-%s.mp4" % job_id
+              with open(path, "rb") as fh:
+                  blob = fh.read()
+              up = urllib.request.Request(
+                  "%s/repos/%s/releases/%s/assets?name=%s" % (GH_UPLOAD, repo, rel["id"], name),
+                  data=blob,
+                  headers=dict(headers, **{"content-type": "video/mp4"}),
+                  method="POST")
+              try:
+                  with urllib.request.urlopen(up, timeout=300) as resp:
+                      asset = json.loads(resp.read())
+              except urllib.error.HTTPError as err:
+                  log("asset upload failed: %s %s" % (err.code, err.read().decode("utf-8", "replace")[:200]))
+                  return None
+              log("published release asset (%d bytes)" % len(blob))
+              return asset.get("browser_download_url")
+
+
+          def multipart(job_id, path):
+              boundary = "----pharon" + uuid.uuid4().hex
+              parts = [("--%s\r\nContent-Disposition: form-data; name=\"id\"\r\n\r\n%s\r\n"
+                        % (boundary, job_id)).encode()]
+              ctype = mimetypes.guess_type(path)[0] or "video/mp4"
+              with open(path, "rb") as fh:
+                  blob = fh.read()
+              parts.append(("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"
+                            "Content-Type: %s\r\n\r\n" % (boundary, os.path.basename(path), ctype)).encode())
+              parts.append(blob)
+              parts.append(("\r\n--%s--\r\n" % boundary).encode())
+              return b"".join(parts), "multipart/form-data; boundary=%s" % boundary
+
+
+          def fetch_voice(job_id, line, audio_dir):
+              """Ask the worker for this line's audio and write it as <id>.wav."""
+              out = os.path.join(audio_dir, line["id"] + ".wav")
+              style = DE_STYLE if line.get("lang") == "de" else AR_STYLE
+              status, data = call("POST", "/bridge/tts",
+                                  payload={"text": line["text"], "voice": VOICE, "style": style},
+                                  want_bytes=True)
+              if status != 200 or not isinstance(data, bytes) or len(data) < 1000:
+                  raise RuntimeError("tts failed for line %s (%s)" % (line["id"], status))
+              with open(out, "wb") as fh:
+                  fh.write(data)
+              return out
+
+
+          def run():
+              if not KEY:
+                  raise SystemExit("PHARON_KEY is not set")
+
+              status, body = call("GET", "/bridge/next")
+              if status in (401, 403):
+                  if register_if_needed():
+                      status, body = call("GET", "/bridge/next")
+              if status != 200:
+                  log("worker refused the claim: %s %s" % (status, body))
+                  return 2
+
+              job = body.get("job")
+              if not job:
+                  log("no job waiting")
+                  return 0
+
+              jid = job["id"]
+              script = json.loads(job.get("script") or "null")
+              if not script or not script.get("lines"):
+                  log("job %s has no script yet" % jid)
+                  call("POST", "/bridge/progress", payload={"id": jid, "state": "scripting", "note": "مستني السكربت"})
+                  return 0
+
+              lines = script["lines"]
+              log("job %s: %r (%d lines)" % (jid, job.get("prompt", "")[:60], len(lines)))
+
+              job_dir = os.path.join(WORK, str(jid))
+              if os.path.isdir(job_dir):
+                  shutil.rmtree(job_dir)
+              audio_dir = os.path.join(job_dir, "audio")
+              os.makedirs(audio_dir)
+
+              with open(os.path.join(job_dir, "lines.txt"), "w", encoding="utf-8") as fh:
+                  for ln in lines:
+                      fh.write("%s|%s|%s\n" % (ln["id"], ln.get("lang", "ar"), ln["text"]))
+              cards = []
+              for ln in lines:
+                  card = {"id": ln["id"]}
+                  for k in ("big", "boxed", "display", "highlight"):
+                      if k in ln:
+                          card[k] = ln[k]
+                  cards.append(card)
+              with open(os.path.join(job_dir, "cards.json"), "w", encoding="utf-8") as fh:
+                  json.dump(cards, fh, ensure_ascii=False)
+
+              call("POST", "/bridge/progress", payload={"id": jid, "state": "audio", "note": "بيسجل الصوت"})
+              for ln in lines:
+                  fetch_voice(jid, ln, audio_dir)
+              log("voice done for %d lines" % len(lines))
+
+              call("POST", "/bridge/progress", payload={"id": jid, "state": "claimed", "note": "بيرندر"})
+              proc = subprocess.run([sys.executable, os.path.join(HERE, "render_job.py"), str(jid)],
+                                    capture_output=True, text=True)
+              for line in (proc.stdout or "").strip().splitlines()[-6:]:
+                  log("  " + line)
+              if proc.returncode != 0:
+                  err = ((proc.stderr or "") + (proc.stdout or "")).strip().splitlines()[-4:]
+                  raise RuntimeError("render failed: " + " / ".join(err)[:280])
+
+              mp4 = os.path.join(WORK, "%s.mp4" % jid)
+              size = os.path.getsize(mp4)
+              if size > MAX_UPLOAD:
+                  raise RuntimeError("video is %.1f MB, over the 16 MB WhatsApp limit" % (size / 1048576.0))
+
+              # الطريق الأساسي: رابط عام على GitHub، فالووركر مايلمسش البايتات
+              url = publish_release(jid, mp4, job.get("prompt", ""))
+              if url:
+                  status, out = call("POST", "/bridge/result", payload={"id": str(jid), "url": url})
+              else:
+                  log("no GitHub token here, falling back to uploading the bytes to the worker")
+                  body, ctype = multipart(str(jid), mp4)
+                  status, out = call("POST", "/bridge/result", raw=body, ctype=ctype)
+              if status != 200 or not out.get("ok"):
+                  raise RuntimeError("delivery failed: %s %s" % (status, out))
+              log("delivered job %s (sent=%s via=%s)" % (jid, out.get("sent"), out.get("via")))
+              return 0
+
+
+          def main():
+              started = time.time()
+              try:
+                  code = run()
+              except Exception as err:  # noqa: BLE001 - the worker must hear about it
+                  log("ERROR %s" % err)
+                  code = 2
+              log("finished in %.1fs" % (time.time() - started))
+              return code
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PYEOF
+          cat > service/render_job.py <<'PYEOF'
+          #!/usr/bin/env python3
+          # -*- coding: utf-8 -*-
+          """Renders one bridge job with the «قاعدة في دقيقتين» pipeline.
+
+          Inputs, all under work/<id>/:
+            job.json     {"id":..,"prompt":".."}
+            lines.txt    id|lang|text     (one row per narration clip, same format as the
+                                          Akkusativ episode: a-clips Arabic, d-clips German)
+            cards.json   optional list of card dicts, same keys render4.py understands
+                         (big, boxed, display, highlight, graphic, reveal)
+            audio/<id>.wav   one clip per id, from main's tools speak
+
+          Output: work/<id>.mp4 (1080x1920, H.264 + AAC, faststart).
+
+          The renderer itself is the real render4.py from the Akkusativ episode, copied
+          into a scratch dir per job so its own lines.txt is the job's lines.txt. Nothing
+          in render4.py is edited: if the agent ships a newer render4.py, replacing the
+          file is enough.
+          """
+          import argparse
+          import importlib.util
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+
+          HERE = os.path.dirname(os.path.abspath(__file__))
+          WORK = os.path.join(HERE, "work")
+          RENDERER = os.environ.get("PHARON_RENDER4", os.path.join(HERE, "..", "pipeline", "render4.py"))
+          FFMPEG = shutil.which("ffmpeg") or "/opt/instinct/media/bin/ffmpeg"
+          FFPROBE = shutil.which("ffprobe") or "/opt/instinct/media/bin/ffprobe"
+
+
+          def die(msg):
+              print("RENDER_FAILED " + msg)
+              sys.exit(1)
+
+
+          def read_lines(path):
+              rows = []
+              with open(path, encoding="utf-8") as fh:
+                  for raw in fh:
+                      if not raw.strip():
+                          continue
+                      parts = raw.rstrip("\n").split("|", 2)
+                      if len(parts) != 3:
+                          die("bad line in lines.txt: %r" % raw[:80])
+                      rows.append({"id": parts[0].strip(), "lang": parts[1].strip(), "text": parts[2]})
+              if not rows:
+                  die("lines.txt is empty")
+              return rows
+
+
+          def default_cards(rows):
+              cards = []
+              for r in rows:
+                  card = {"id": r["id"]}
+                  if r["lang"] == "de":
+                      card["big"] = True
+                  cards.append(card)
+              return cards
+
+
+          def check_audio(rows, audio_dir):
+              missing = []
+              for r in rows:
+                  p = os.path.join(audio_dir, r["id"] + ".wav")
+                  if not os.path.exists(p):
+                      p2 = os.path.join(audio_dir, r["id"] + ".mp3")
+                      if not os.path.exists(p2):
+                          missing.append(r["id"])
+                      else:
+                          # render4 wants .wav; convert
+                          wav = os.path.join(audio_dir, r["id"] + ".wav")
+                          subprocess.run([FFMPEG, "-y", "-v", "error", "-i", p2, "-ar", "24000", "-ac", "1", wav], check=True)
+              if missing:
+                  die("audio missing for clips: %s" % ", ".join(missing))
+
+
+          def probe_duration(path):
+              out = subprocess.check_output([FFPROBE, "-v", "error", "-show_entries", "format=duration",
+                                             "-of", "csv=p=0", path]).strip()
+              return float(out)
+
+
+          def main():
+              ap = argparse.ArgumentParser()
+              ap.add_argument("job_id")
+              ap.add_argument("--keep", action="store_true", help="keep the scratch frames")
+              args = ap.parse_args()
+
+              job_dir = os.path.join(WORK, args.job_id)
+              lines_path = os.path.join(job_dir, "lines.txt")
+              audio_dir = os.path.join(job_dir, "audio")
+              cards_path = os.path.join(job_dir, "cards.json")
+              out_mp4 = os.path.join(WORK, "%s.mp4" % args.job_id)
+
+              if not os.path.isdir(job_dir):
+                  die("no work dir for job %s" % args.job_id)
+              if not os.path.exists(lines_path):
+                  die("no lines.txt for job %s" % args.job_id)
+              if not os.path.isdir(audio_dir):
+                  die("no audio/ for job %s" % args.job_id)
+              if not os.path.exists(RENDERER):
+                  die("renderer not found at %s" % RENDERER)
+
+              rows = read_lines(lines_path)
+              check_audio(rows, audio_dir)
+              cards = json.load(open(cards_path, encoding="utf-8")) if os.path.exists(cards_path) else default_cards(rows)
+              ids = [c["id"] for c in cards]
+              if ids != [r["id"] for r in rows]:
+                  die("cards.json ids do not match lines.txt order")
+
+              scr
