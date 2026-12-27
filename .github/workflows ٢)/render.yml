@@ -1,0 +1,93 @@
+# Pharon — فارون بيعمل الفيديو بنفسه
+# الوركفلو ده صغير: كل الكود أربع ملفات بايثون في جذر الريبو.
+#   render_service.py  — بيسحب الجوب من الووركر، بيجيب الصوت، بيبعت النتيجة
+#   render_job.py      — بيرندر الجوب (كروت أو حواري)
+#   render4.py         — محرك الكروت (٦ ألوان)
+#   dialogue.py        — محرك الفيديو الحواري (٣ مقاسات)
+# محتاج في Settings → Secrets and variables → Actions:
+#   PHARON_BASE = https://<اسم-البوت>.workers.dev
+#   PHARON_KEY  = مفتاح طويل (٣٢ حرف على الأقل)
+# وصور المشهد في جذر الريبو: dialogue-cafe.png و dialogue-cafe-tall.png
+name: render
+
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "job id from the bridge (optional)"
+        required: false
+  schedule:
+    - cron: "7,17,27,37,47,57 * * * *"
+
+concurrency:
+  group: pharon-render
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: tools - ffmpeg and Pillow with Arabic shaping
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libraqm0 >/dev/null 2>&1 || true
+          ffmpeg -version | head -1
+          python3 -m pip install --quiet --upgrade pip
+          python3 -m pip install --quiet "pillow>=10"
+          echo "tools ready"
+
+      - name: fonts - downloaded at run time, fail loudly
+        run: |
+          set -e
+          mkdir -p fonts
+          BASE=https://raw.githubusercontent.com/google/fonts/main/ofl
+          get() {
+            echo "downloading $2"
+            if ! curl -fsSL --retry 3 --retry-delay 2 -o "fonts/$2" "$BASE/$1"; then
+              echo "FATAL: could not download the font $2 from $BASE/$1 — stopping, nothing was rendered."
+              exit 1
+            fi
+            test -s "fonts/$2" || { echo "FATAL: $2 came back empty"; exit 1; }
+          }
+          get ibmplexsansarabic/IBMPlexSansArabic-Bold.ttf IBMPlexSansArabic-Bold.ttf
+          get tajawal/Tajawal-Bold.ttf Tajawal-Bold.ttf
+          get almarai/Almarai-Bold.ttf Almarai-Bold.ttf
+          get poppins/Poppins-Bold.ttf Poppins-Bold.ttf
+          get poppins/Poppins-SemiBold.ttf Poppins-SemiBold.ttf
+          ls -l fonts
+
+      - name: files - compiled from the repo, nothing written inline
+        run: |
+          set -e
+          for f in render_service.py render_job.py render4.py dialogue.py; do
+            test -f "$f" || { echo "FATAL: $f is missing from the repo"; exit 1; }
+          done
+          python3 -m py_compile render_service.py render_job.py render4.py dialogue.py
+          python3 render_service.py --check
+          echo "files compiled and checked"
+
+      - name: render one job
+        env:
+          PHARON_BASE: ${{ secrets.PHARON_BASE }}
+          PHARON_KEY: ${{ secrets.PHARON_KEY }}
+          PHARON_VOICE: ${{ vars.PHARON_VOICE || 'Alnilam' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 render_service.py
+
+      - name: keep the schedule alive (GitHub disables idle schedules after 60 days)
+        if: always()
+        run: |
+          git config user.name "pharon-render"
+          git config user.email "render@users.noreply.github.com"
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .heartbeat
+          git add .heartbeat
+          git diff --quiet --cached || git commit -m heartbeat --quiet
+          git push --quiet origin "HEAD:${GITHUB_REF_NAME:-main}" || true
